@@ -1,173 +1,214 @@
-Explainable CNN for Medical Image Shift Detection (ISIC 2019)
-This project builds an explainable CNN pipeline that can detect when skin‑lesion images are out‑of‑distribution (OOD) due to distribution shift (e.g., different scanner/lighting) and visualizes this behavior in a Tableau dashboard.
+# Explainable CNN for Medical Image Shift Detection (ISIC 2019)
 
-Dashboard:
-https://public.tableau.com/views/MedshiftDashboardCNN/AverageOODScoreNormalvsShiftedImages?:language=en-US&:sid=&:redirect=auth&:display_count=n&:origin=viz_share_link
+Detects when a skin-lesion classifier is looking at out-of-distribution (OOD)
+input — a different scanner, different lighting — so those predictions can be
+flagged as unreliable instead of silently trusted.
 
-Problem
-CNNs trained on medical images often fail silently when conditions change: new scanners, different patient populations, or altered acquisition settings. Models may still output confident predictions, even though the input is unlike the training data.
-​
+**Dashboard:** https://public.tableau.com/views/MedshiftDashboardCNN/AverageOODScoreNormalvsShiftedImages
 
-This project tackles the question:
+---
 
-“Can we detect when our skin‑lesion classifier is seeing shifted images and treat those predictions as unreliable?”
+## Problem
 
-Data and model
-Dataset: ISIC 2019 skin lesion classification (8 diagnostic classes: AK, BCC, BKL, DF, MEL, NV, SCC, VASC).
-​
+CNNs trained on medical images fail *silently*. When acquisition conditions
+change, the model keeps producing confident predictions, and that confidence
+looks identical to confidence on data it actually understands. In a clinical
+setting, a confident-but-wrong prediction nobody checks can cause harm.
 
-Preprocessing:
+> Can we detect when the classifier is seeing shifted images, and treat those
+> predictions as unreliable?
 
-Original class folders are consolidated into data/processed/isic2019/images/.
+The deliverable is not a better classifier. It is a **safety layer that knows
+when the classifier should not be trusted.**
 
-isic_labels.csv stores image, label, class_name for 25k+ images.
+---
 
-Data is split into Train (70%), ID test (15%), shifted/OOD test (15%) using split_id_ood.py.
+## Data and model
 
-Model: ResNet‑18 with ImageNet pretrained weights, final FC layer replaced with 8‑class head and fine‑tuned on ISIC.
-​
+**Dataset.** ISIC 2019 skin lesion classification, 8 diagnostic classes
+(AK, BCC, BKL, DF, MEL, NV, SCC, VASC), ~25k images.
 
-Training scripts:
+Heavily imbalanced: NV is roughly half the data, while DF and VASC have only
+tens of images. All splits are stratified to preserve class proportions.
 
-preprocess_isic_from_folders.py – builds images/ and isic_labels.csv.
+**Model.** ResNet-18 with ImageNet-pretrained weights, final FC layer replaced
+with an 8-class head and fine-tuned. Transfer learning is what makes this
+feasible — the dataset is far too small to train a CNN from scratch.
 
-train.py – trains ResNet‑18 and saves models/resnet_isic_best.pt.
+**Splits.** 70% train / 15% ID test / 15% OOD test (3,800 images each test split).
 
-Distribution shift and OOD scoring
-Simulated distribution shift
-To mimic a new scanner / acquisition change, the OOD test split uses stronger image transformations:
+---
 
-Increased brightness/contrast (ColorJitter).
+## Method
 
-Gaussian blur to simulate different resolution/denoising.
+### Simulated distribution shift
 
-The same underlying lesions are used, but their appearance is shifted relative to the training distribution.
+The ID and OOD test sets are drawn from the same pool. What makes one "OOD" is
+the transform applied at feature-extraction time: fixed brightness ×1.4,
+contrast ×1.4, and Gaussian blur at sigma 2.0. Same lesions, shifted appearance.
 
-Mahalanobis OOD score
-For OOD detection, the project uses a Mahalanobis‑based distance in feature space, a common approach in medical imaging.
-​
+The shift is **deterministic**. A scanner change is a systematic difference, so
+modelling it with a fixed transform is both more faithful and reproducible than
+sampling a random jitter per image.
 
-Steps:
+### Mahalanobis OOD score
 
-Pass each image through the trained ResNet‑18 and take the penultimate layer features (512‑dim vector).
+1. Pass each image through the trained ResNet and take the 512-dim penultimate
+   feature vector — the model's own compressed representation.
+2. Fit a Gaussian to the **ID features only** (mean μ, covariance Σ). OOD data
+   never informs the definition of "normal", or the evaluation is circular.
+3. Score each feature vector by its distance from that distribution:
 
-On ID test features, estimate a Gaussian with mean 
-μ
-μ and covariance 
-Σ
-Σ using EmpiricalCovariance.
-​
+   ```
+   OOD_score(z) = sqrt( (z − μ)ᵀ Σ⁻¹ (z − μ) )
+   ```
 
-For any feature vector 
-z
-z, compute the Mahalanobis distance:
+Mahalanobis distance measures distance *relative to the shape of the data*: a
+small step in a direction where normal data is tight counts as far; a large step
+along a naturally spread direction counts as near.
 
-OODScore
-(
-z
-)
-=
-(
-z
-−
-μ
-)
-T
-Σ
-−
-1
-(
-z
-−
-μ
-)
-OODScore(z)= 
-(z−μ) 
-T
- Σ 
-−1
- (z−μ)
- 
-Higher scores mean the feature is farther from the “normal” training distribution and is more likely OOD.
-​
+Distance is measured in **feature space, not pixel space** — that is where the
+model's actual perception lives. Pixel distance would flag every brightness
+change as strange whether or not it troubles the model.
 
-Scripts:
+---
 
-extract_features.py – saves ID/OOD feature matrices and labels.
+## Results
 
-compute_mahalanobis.py – computes OOD scores and writes results/medshift_results.csv.
+| | value |
+|---|---|
+| Mean OOD score, ID split | 22.3 |
+| Mean OOD score, shifted split | 25.6 |
+| OOD-detection AUROC | **0.688** |
+| Flag rate at ID 95th-percentile threshold | 20.7% of shifted, 5.0% of normal |
 
-add_predictions.py – adds model predictions, confidence, and correctness to produce medshift_results_with_preds.csv.
+Shifted images do score higher, but the distributions overlap substantially.
+AUROC ≈ 0.69 means that given one normal and one shifted image, the score ranks
+them correctly about 69% of the time — real signal, modest separation.
 
-Each row of medshift_results_with_preds.csv contains:
+### The density model is not the bottleneck
 
-image – filename.
+| Density model | AUROC |
+|---|---|
+| Single pooled Gaussian, empirical covariance | 0.688 |
+| Per-class Gaussians, shared covariance (Lee et al., 2018) | 0.690 |
+| Single Gaussian, Ledoit–Wolf shrinkage | 0.681 |
 
-true_label – ground‑truth class ID.
+The obvious "next step" — per-class Gaussians — changes nothing. That is the
+useful finding: the limit is not the density estimate. A ResNet trained with
+augmentation is already fairly robust to brightness and blur, so the simulated
+shift barely moves the representation. Raising separation requires a shift that
+actually changes the features: a different real acquisition source, a held-out
+class, or a stronger corruption.
 
-split – "id" or "ood_shifted".
+---
 
-ood_score – Mahalanobis OOD distance.
+## Dashboard
 
-pred_label – predicted class ID.
+`results/medshift_results_with_preds.csv` feeds two Tableau views.
 
-pred_conf – predicted probability for that class.
+**Average OOD Score: ID vs Shifted.** Shifted images sit measurably higher,
+confirming the detector registers the shift.
 
-correct – 1 if prediction matches true_label, else 0.
+**Confidence vs OOD Score.** Scatter of every image — x: OOD score, y: softmax
+confidence, colour: correct/incorrect. The model stays confident across the
+range, and errors become relatively more common as the score rises. High OOD
+score is a warning that a confident prediction may still be wrong.
 
-Tableau dashboard
-The Tableau Public dashboard consumes medshift_results_with_preds.csv and provides three key views.
+Note the honest reading: this is a **trend, not a clean cutoff.** There are
+correct predictions at high scores and errors at low ones.
 
-1. Average OOD Score: Normal vs Shifted Images
-Sheet: Average OOD Score: Normal vs Shifted Images
+### Output columns
 
-View: Point/boxplot of OOD score grouped by split (id vs ood_shifted).
+| column | meaning |
+|---|---|
+| `image` | filename |
+| `true_label` | ground-truth class ID (0–7) |
+| `split` | `id` or `ood_shifted` |
+| `ood_score` | Mahalanobis distance from the ID distribution |
+| `pred_label` | predicted class ID |
+| `pred_conf` | softmax probability of the predicted class |
+| `correct` | 1 if prediction matches truth |
 
-Insight:
+---
 
-Shifted images have higher average OOD scores, confirming that Mahalanobis distance recognizes them as farther from the training distribution.
+## Running it
 
-This suggests the OOD detector can flag potentially unreliable inputs before the model makes a hard decision.
-​
+```bash
+pip install -r requirements.txt
 
-2. Confidence vs OOD Score
-Sheet: Confidence vs OOD Score
+# 1. Consolidate class folders -> images/ + isic_labels.csv
+python -m src.preprocess_isic_from_folders \
+    --raw_dir data/raw/isic2019 --out_dir data/processed/isic2019
 
-View: Scatter plot:
+# 2. Partition train / ID / OOD  -- MUST run before training
+python -m src.split_id_ood
 
-X‑axis: Ood Score (how unusual the image is).
+# 3. Fine-tune ResNet-18 (reads train_labels.csv, never touches test splits)
+python -m src.train --epochs 5 --batch_size 32
 
-Y‑axis: Pred Conf (model’s predicted probability for its chosen class).
+# 4. Extract 512-dim features; OOD split gets the shift
+python -m src.extract_features
 
-Color: Correct (1 = correct, 0 = wrong).
+# 5. Mahalanobis scores + AUROC
+python -m src.compute_mahalanobis
+python -m src.compute_mahalanobis --per_class   # compare density models
 
-Insight:
+# 6. Attach predictions, confidence, correctness
+python -m src.add_predictions
+```
 
-Many correct predictions cluster at lower OOD scores with high confidence.
+Then open `results/medshift_results_with_preds.csv` in Tableau.
 
-As OOD score increases, confidence becomes more scattered and the density of incorrect points (Correct = 0) rises.
+### Two constraints
 
-This demonstrates that high OOD score correlates with unreliable predictions, and such cases should trigger alerts or human review.
+**Step 2 must precede step 3.** `split_id_ood.py` owns the partition;
+`train.py` reads it. Training first would leak test images into training.
+`train.py` raises an error if that happens.
 
+**Steps 4 and 6 must use identical shift parameters** (`--brightness`,
+`--contrast`, `--blur_sigma`) or scores and predictions will describe different
+images. Defaults match; both route through `src/transforms.py`.
 
-How to run locally
-bash
-1. Preprocess data
-python -m src.preprocess_isic_from_folders --raw_dir data/raw/isic2019 --out_dir data/processed/isic2019
+Useful flags: `--class_weights` on `train.py` weights the loss inversely to
+class frequency, which helps with the NV imbalance.
 
-2. Train classifier
-python -m src.train --data_root data/processed/isic2019 --save_dir models --epochs 5 --batch_size 32
+---
 
-3. Split into Train / ID / OOD
-python -m src.split_id_ood --data_root data/processed/isic2019
+## Known limitations
 
-4. Extract features
-python -m src.extract_features --data_root data/processed/isic2019 --model_path models/resnet_isic_best.pt --out_dir results/features
+- **The shift is simulated.** The method transfers, but a real new scanner may
+  move features in ways ColorJitter and blur do not capture. Validating on a
+  genuinely different acquisition source is the necessary next step.
+- **"Explainable" is operational, not pixel-level.** A stakeholder can see *why*
+  a case was flagged (its score, and where it falls relative to normal), but
+  there is no Grad-CAM showing *which regions* drove the decision.
+- **Class imbalance is not corrected by default.** Splits are stratified, but
+  training uses unweighted loss unless `--class_weights` is passed. Rare classes
+  are under-served, and the ID Gaussian is skewed toward NV.
+- **Separation is modest.** AUROC 0.688. See the density-model table above for
+  why, and what would actually move it.
 
-5. Compute OOD scores
-python -m src.compute_mahalanobis --data_root data/processed/isic2019 --feat_dir results/features --out_dir results
+See `CHANGES.md` for the bugs fixed in this version and their effect on the
+earlier reported numbers.
 
-6. Add predictions and confidence
-python -m src.add_predictions --data_root data/processed/isic2019 --model_path models/resnet_isic_best.pt --results_dir results
-Then open results/medshift_results_with_preds.csv in Tableau and use the published dashboard for interactive exploration.
-​
+---
+
+## Repo layout
+
+```
+src/
+  preprocess_isic_from_folders.py   raw folders -> images/ + labels CSV
+  split_id_ood.py                   train / ID / OOD partition (run first)
+  datasets.py                       ISICDataset
+  models.py                         ResNet-18 with 8-class head
+  transforms.py                     ALL preprocessing, shared across scripts
+  train.py                          fine-tuning loop
+  extract_features.py               512-dim penultimate features
+  compute_mahalanobis.py            OOD scores + AUROC
+  add_predictions.py                predictions, confidence, correctness
+results/                            output CSVs for Tableau
+```
+
+`transforms.py` exists because the ID/OOD preprocessing was previously defined
+twice and drifted. Defining it once makes that class of bug impossible.
