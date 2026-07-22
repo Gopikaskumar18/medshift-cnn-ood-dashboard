@@ -4,7 +4,7 @@ Detects when a skin-lesion classifier is looking at out-of-distribution (OOD)
 input — a different scanner, different lighting — so those predictions can be
 flagged as unreliable instead of silently trusted.
 
-**Dashboard:** https://public.tableau.com/views/MedshiftDashboardCNN/AverageOODScoreNormalvsShiftedImages
+**Dashboard:** https://public.tableau.com/views/MedshiftDashboardCNN_17846861956500/Dashboard1
 
 ---
 
