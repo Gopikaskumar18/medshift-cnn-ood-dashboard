@@ -34,7 +34,7 @@ from src.datasets import ISICDataset
 from src.models import create_resnet18
 from src.transforms import get_train_transform, get_eval_transform
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
 
 
 def set_seed(seed: int):

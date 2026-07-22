@@ -8,6 +8,29 @@ flagged as unreliable instead of silently trusted.
 
 ---
 
+## Headline finding
+
+Under simulated acquisition shift, the classifier's accuracy fell **27 points**
+while its confidence fell only **6**.
+
+| | ID (normal) | Shifted | change |
+|---|---|---|---|
+| Accuracy | 75.6% | **48.3%** | −27.4 pts |
+| Mean confidence | 85.2% | 79.5% | −5.7 pts |
+| Mean OOD score | 22.3 | 31.1 | +8.9 |
+
+The majority-class baseline is 50.8% — predicting NV every time. **On shifted
+images the model scores below that baseline**, meaning it has essentially no
+useful skill, while still reporting 79.5% average confidence.
+
+Measured as a calibration gap (confidence minus accuracy), the model is
+overconfident by 9.6 points on normal images and **31.2 points** on shifted
+ones — the gap more than triples.
+
+Softmax confidence gives almost no warning. The Mahalanobis OOD score does.
+
+---
+
 ## Problem
 
 CNNs trained on medical images fail *silently*. When acquisition conditions
@@ -26,16 +49,29 @@ when the classifier should not be trusted.**
 ## Data and model
 
 **Dataset.** ISIC 2019 skin lesion classification, 8 diagnostic classes
-(AK, BCC, BKL, DF, MEL, NV, SCC, VASC), ~25k images.
+(AK, BCC, BKL, DF, MEL, NV, SCC, VASC), 25,331 images.
 
-Heavily imbalanced: NV is roughly half the data, while DF and VASC have only
-tens of images. All splits are stratified to preserve class proportions.
+Heavily imbalanced — NV is 50.8% of the data while DF is 0.94% and VASC 1.0%,
+a 54:1 ratio between most and least common class. All splits are stratified;
+class proportions match to four decimal places across train, ID and OOD.
 
 **Model.** ResNet-18 with ImageNet-pretrained weights, final FC layer replaced
 with an 8-class head and fine-tuned. Transfer learning is what makes this
 feasible — the dataset is far too small to train a CNN from scratch.
 
-**Splits.** 70% train / 15% ID test / 15% OOD test (3,800 images each test split).
+**Splits.** 17,731 train / 3,800 ID test / 3,800 OOD test. Training further
+splits its own pool into 14,184 fit / 3,547 validation, never touching the test
+sets.
+
+**Training.** 5 epochs, Adam at 1e-4, batch size 32, cross-entropy.
+Best validation accuracy 77.1%.
+
+Worth noting in the training curve: validation loss bottomed at epoch 3 (0.6702)
+and rose through epochs 4 and 5 while accuracy kept improving. Rising loss
+alongside rising accuracy means confidence is drifting away from correctness —
+the model is becoming miscalibrated even as it gets more accurate. That is the
+same failure mode this project exists to detect, visible before any shift is
+applied.
 
 ---
 
@@ -43,13 +79,17 @@ feasible — the dataset is far too small to train a CNN from scratch.
 
 ### Simulated distribution shift
 
-The ID and OOD test sets are drawn from the same pool. What makes one "OOD" is
-the transform applied at feature-extraction time: fixed brightness ×1.4,
-contrast ×1.4, and Gaussian blur at sigma 2.0. Same lesions, shifted appearance.
+ID and OOD test sets are drawn from the same pool. What makes one "OOD" is the
+transform applied at feature-extraction time: fixed brightness ×1.4, contrast
+×1.4, and Gaussian blur at sigma 2.0. Same lesions, shifted appearance.
 
-The shift is **deterministic**. A scanner change is a systematic difference, so
-modelling it with a fixed transform is both more faithful and reproducible than
-sampling a random jitter per image.
+The shift is **deterministic** by design. A real scanner change is a systematic
+difference, not a random one, so applying a fixed transform is more faithful to
+the premise than sampling a random jitter per image — and it makes every
+reported score reproducible across runs.
+
+Shift strength is exposed as CLI flags, so sensitivity to shift magnitude can be
+tested deliberately rather than left implicit.
 
 ### Mahalanobis OOD score
 
@@ -71,52 +111,61 @@ Distance is measured in **feature space, not pixel space** — that is where the
 model's actual perception lives. Pixel distance would flag every brightness
 change as strange whether or not it troubles the model.
 
+**Fit check.** The mean ID Mahalanobis distance is 22.28 against √512 = 22.63.
+For a well-fit Gaussian in *d* dimensions the mean distance should sit near √d,
+confirming the covariance estimate is not degenerate.
+
 ---
 
 ## Results
 
 | | value |
 |---|---|
-| Mean OOD score, ID split | 22.3 |
-| Mean OOD score, shifted split | 25.6 |
-| OOD-detection AUROC | **0.688** |
-| Flag rate at ID 95th-percentile threshold | 20.7% of shifted, 5.0% of normal |
+| Mean OOD score, ID split | 22.28 (sd 3.98) |
+| Mean OOD score, shifted split | 31.15 (sd 6.82) |
+| **OOD-detection AUROC** | **0.888** |
+| Threshold at ID 95th percentile | 29.59 |
+| Flag rate at that threshold | 53.0% of shifted, 5.0% of normal |
 
-Shifted images do score higher, but the distributions overlap substantially.
-AUROC ≈ 0.69 means that given one normal and one shifted image, the score ranks
-them correctly about 69% of the time — real signal, modest separation.
+AUROC 0.888 means that given one normal and one shifted image, the score ranks
+them correctly about 89% of the time. At a 5% false-alarm rate the detector
+catches just over half of shifted images.
 
-### The density model is not the bottleneck
+### Density model comparison
 
 | Density model | AUROC |
 |---|---|
-| Single pooled Gaussian, empirical covariance | 0.688 |
-| Per-class Gaussians, shared covariance (Lee et al., 2018) | 0.690 |
-| Single Gaussian, Ledoit–Wolf shrinkage | 0.681 |
+| Single pooled Gaussian, empirical covariance | 0.888 |
+| Per-class Gaussians, shared covariance (Lee et al., 2018) | 0.891 |
 
-The obvious "next step" — per-class Gaussians — changes nothing. That is the
-useful finding: the limit is not the density estimate. A ResNet trained with
-augmentation is already fairly robust to brightness and blur, so the simulated
-shift barely moves the representation. Raising separation requires a shift that
-actually changes the features: a different real acquisition source, a held-out
-class, or a stronger corruption.
+Per-class Gaussians — the standard methodological refinement — move AUROC by
+0.003. The simpler pooled model is used as the default since the added
+complexity buys nothing measurable here.
+
+What *does* move the result is shift magnitude. Separation is highly sensitive
+to how strongly the input is perturbed, which is the main caveat on any single
+AUROC figure reported for a simulated shift.
 
 ---
 
 ## Dashboard
 
-`results/medshift_results_with_preds.csv` feeds two Tableau views.
+`results/medshift_results_with_preds.csv` feeds the Tableau views.
 
-**Average OOD Score: ID vs Shifted.** Shifted images sit measurably higher,
-confirming the detector registers the shift.
+**Average OOD Score: ID vs Shifted.** Shifted images sit clearly higher
+(31.1 vs 22.3), confirming the detector registers the shift.
 
 **Confidence vs OOD Score.** Scatter of every image — x: OOD score, y: softmax
-confidence, colour: correct/incorrect. The model stays confident across the
-range, and errors become relatively more common as the score rises. High OOD
-score is a warning that a confident prediction may still be wrong.
+confidence, colour: correct/incorrect. Confidence stays high across the whole
+range while the density of incorrect points rises with the score. High OOD score
+is a warning that a confident prediction may still be wrong.
 
-Note the honest reading: this is a **trend, not a clean cutoff.** There are
-correct predictions at high scores and errors at low ones.
+**Accuracy by split.** 75.6% vs 48.3% against a 50.8% majority baseline — the
+clearest single view of the silent-failure problem.
+
+Read these as a **trend, not a clean cutoff**. There are correct predictions at
+high OOD scores and errors at low ones; the score shifts the odds, it does not
+partition the data.
 
 ### Output columns
 
@@ -141,7 +190,7 @@ pip install -r requirements.txt
 python -m src.preprocess_isic_from_folders \
     --raw_dir data/raw/isic2019 --out_dir data/processed/isic2019
 
-# 2. Partition train / ID / OOD  -- MUST run before training
+# 2. Partition train / ID / OOD  -- must run before training
 python -m src.split_id_ood
 
 # 3. Fine-tune ResNet-18 (reads train_labels.csv, never touches test splits)
@@ -160,37 +209,44 @@ python -m src.add_predictions
 
 Then open `results/medshift_results_with_preds.csv` in Tableau.
 
-### Two constraints
+### Three constraints
 
-**Step 2 must precede step 3.** `split_id_ood.py` owns the partition;
-`train.py` reads it. Training first would leak test images into training.
-`train.py` raises an error if that happens.
+**Step 2 must precede step 3.** `split_id_ood.py` owns the partition and
+`train.py` reads it, so the model never sees a test image. `train.py` raises an
+error if any training image appears in a held-out split.
 
 **Steps 4 and 6 must use identical shift parameters** (`--brightness`,
-`--contrast`, `--blur_sigma`) or scores and predictions will describe different
-images. Defaults match; both route through `src/transforms.py`.
+`--contrast`, `--blur_sigma`), or OOD scores and predictions would describe
+different versions of the same image. Defaults match, and both scripts route
+through `src/transforms.py` so the preprocessing is defined exactly once.
+
+**`--per_class` overwrites `medshift_results.csv`.** Re-run step 5 without the
+flag before step 6 if you want the pooled-Gaussian scores in the dashboard.
 
 Useful flags: `--class_weights` on `train.py` weights the loss inversely to
-class frequency, which helps with the NV imbalance.
+class frequency, which helps with the NV imbalance. On Apple Silicon, the device
+line in `train.py`, `extract_features.py` and `add_predictions.py` can be
+pointed at MPS for a substantial speedup.
 
 ---
 
 ## Known limitations
 
 - **The shift is simulated.** The method transfers, but a real new scanner may
-  move features in ways ColorJitter and blur do not capture. Validating on a
-  genuinely different acquisition source is the necessary next step.
+  move features in ways brightness and blur do not capture. Validating on a
+  genuinely different acquisition source is the necessary next step — and
+  because separation is sensitive to shift magnitude, any AUROC from a simulated
+  shift should be read as indicative rather than definitive.
 - **"Explainable" is operational, not pixel-level.** A stakeholder can see *why*
   a case was flagged (its score, and where it falls relative to normal), but
   there is no Grad-CAM showing *which regions* drove the decision.
 - **Class imbalance is not corrected by default.** Splits are stratified, but
   training uses unweighted loss unless `--class_weights` is passed. Rare classes
   are under-served, and the ID Gaussian is skewed toward NV.
-- **Separation is modest.** AUROC 0.688. See the density-model table above for
-  why, and what would actually move it.
-
-See `CHANGES.md` for the bugs fixed in this version and their effect on the
-earlier reported numbers.
+- **Half of shifted images still slip through** at a 5% false-alarm threshold.
+  In a clinical deployment the threshold would move to favour sensitivity and
+  accept more false alarms, since a missed unreliable prediction costs more than
+  an unnecessary human check.
 
 ---
 
@@ -202,7 +258,7 @@ src/
   split_id_ood.py                   train / ID / OOD partition (run first)
   datasets.py                       ISICDataset
   models.py                         ResNet-18 with 8-class head
-  transforms.py                     ALL preprocessing, shared across scripts
+  transforms.py                     all preprocessing, shared across scripts
   train.py                          fine-tuning loop
   extract_features.py               512-dim penultimate features
   compute_mahalanobis.py            OOD scores + AUROC
@@ -210,5 +266,6 @@ src/
 results/                            output CSVs for Tableau
 ```
 
-`transforms.py` exists because the ID/OOD preprocessing was previously defined
-twice and drifted. Defining it once makes that class of bug impossible.
+All image preprocessing lives in `src/transforms.py` and is routed through a
+single `get_transform_for_split()` call, so the ID and OOD pipelines cannot
+diverge between scripts.

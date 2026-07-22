@@ -32,7 +32,7 @@ from src.datasets import ISICDataset
 from src.models import create_resnet18
 from src.transforms import get_transform_for_split
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
 
 
 @torch.no_grad()
